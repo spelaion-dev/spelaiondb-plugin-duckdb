@@ -17,6 +17,8 @@ says only what is different in this repository.
   `describe_tables` (SpelaionDB's SDB-220) is every table of a schema in the catalog queries of
   one: both go through `introspect::describe`, with or without the table's name, so the two
   cannot differ (`tests/duckdb.rs` compares them, and so does SpelaionDB's conformance set).
+  `details.rs` reads a relation's properties and dependencies (SpelaionDB's SDB-393): DuckDB
+  records foreign keys only, so views and macros are named as untracked, never an empty list.
 - `src/dbf.rs` and `src/read_dbf.rs`: `read_dbf(path)`, dBase and FoxPro tables (`.dbf`, with
   their `.dbt` or `.fpt` memos) as rows, for SpelaionDB's folders of files (SDB-323). Registered
   on in-memory connections only. **The files are untrusted input**: `dbf.rs` checks every count
