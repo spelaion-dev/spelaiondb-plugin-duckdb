@@ -31,7 +31,14 @@ async-trait = "0.1"
 # parquet: compiled in, so reading or writing a Parquet file never downloads DuckDB's extension
 # at run time, and works where file and network access are off except for chosen folders (a
 # folder of files in SpelaionDB, SDB-316).
-duckdb = { version = "=1.20000.1", default-features = false, features = ["bundled", "parquet"] }
+# vtab-arrow: `read_dbf` (src/read_dbf.rs) hands its rows to DuckDB as Arrow batches through
+# duckdb-rs's safe table function API.
+duckdb = { version = "=1.20000.1", default-features = false, features = ["bundled", "parquet", "vtab-arrow"] }
+# Text of dBase and FoxPro tables in their code page: the DOS and Windows ones (yore), the
+# Japanese, Chinese and Korean ones (encoding_rs).
+encoding_rs = "0.8"
+yore = "1.4"
+thiserror = "2"
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
