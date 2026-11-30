@@ -14,6 +14,15 @@ says only what is different in this repository.
   shared by clones (ADR-016 there). Arrow from DuckDB is converted in `exec.rs`; nested types
   are written as DuckDB's text in `format.rs`; the explorer's objects are in `objects.rs` and
   `introspect.rs`.
+- `src/dbf.rs` and `src/read_dbf.rs`: `read_dbf(path)`, dBase and FoxPro tables (`.dbf`, with
+  their `.dbt` or `.fpt` memos) as rows, for SpelaionDB's folders of files (SDB-323). Registered
+  on in-memory connections only. **The files are untrusted input**: `dbf.rs` checks every count
+  and length against the file's size and fixed limits before it allocates or reads, and each
+  check has a test with a hostile file written byte by byte. **Values are exact** (`N` and `Y`
+  are decimals, never floats). **It reads only what DuckDB would**: the file is read through
+  Rust, so `read_dbf` applies DuckDB's `enable_external_access` and `allowed_directories` itself,
+  after resolving the path. `tests/dbf.rs` reads the dbf gem's fixtures, written by real dBase
+  and FoxPro tools, against that gem's own summaries and records (`tests/fixtures/dbf/README.md`).
 - `src/bin/spelaiondb-plugin-duckdb.rs`: the program. It hands the driver to
   `spelaion_plugin_sdk::run` and nothing else.
 - `tests/duckdb.rs`: the type zoo. Every type is compared with `CAST(… AS VARCHAR)`. A new

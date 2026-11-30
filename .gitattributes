@@ -1,2 +1,8 @@
 # LF everywhere, as in SpelaionDB's repository.
 * text=auto eol=lf
+# dBase and FoxPro tables and memos are bytes (tests/fixtures/dbf).
+*.dbf binary
+*.DBF binary
+*.dbt binary
+*.fpt binary
+*.FPT binary

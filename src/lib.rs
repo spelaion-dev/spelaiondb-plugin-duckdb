@@ -11,10 +11,12 @@
 //! for every file to be closed so, before the plugin's program ends, none is left half written.
 
 use spelaion_dialect::duckdb as dialect;
+pub mod dbf;
 mod exec;
 mod format;
 mod introspect;
 mod objects;
+mod read_dbf;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -126,6 +128,10 @@ fn open(
 ) -> Result<(Option<ActorLease>, duckdb::Connection, Option<ClientLease>)> {
     if path == ":memory:" {
         let conn = duckdb::Connection::open_in_memory().map_err(exec::map_error)?;
+        // dBase and FoxPro tables, read as DuckDB reads its own files (SDB-323): what a folder
+        // of files shows them through.
+        conn.register_table_function::<read_dbf::ReadDbf>("read_dbf")
+            .map_err(exec::map_error)?;
         return Ok((None, conn, None));
     }
     let file = Path::new(path);
