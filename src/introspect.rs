@@ -2,6 +2,8 @@
 //! `duckdb_tables()`…). Schemas of the open database keep their name (`main`); those of
 //! attached databases are shown as `database.schema`.
 
+use std::collections::HashMap;
+
 use duckdb::types::Value;
 use duckdb::{Connection, params, params_from_iter};
 use spelaion_driver_api::{
@@ -160,140 +162,198 @@ pub fn list_columns(conn: &Connection, schema: &str) -> Result<Vec<SchemaColumn>
 }
 
 pub fn describe_table(conn: &Connection, schema: &str, name: &str) -> Result<TableInfo> {
-    let (database, schema) = locate(conn, schema)?;
-    let object = objects(conn, &database, &schema, Some(name), &LikeFilter::default())?
-        .into_iter()
-        .next()
-        .ok_or_else(|| DriverError::Other(format!("{schema}.{name} does not exist")))?;
+    describe(conn, schema, Some(name))?
+        .pop()
+        .ok_or_else(|| DriverError::Other(format!("{schema}.{name} does not exist")))
+}
 
-    let mut statement = conn
-        .prepare(
-            "select column_name, data_type, is_nullable, column_default, comment from duckdb_columns() \
-             where database_name = ? and schema_name = ? and table_name = ? order by column_index",
-        )
-        .map_err(map_error)?;
-    let columns = statement
+/// Every table of `schema`, views left out, ordered by name, in as many catalog queries as one
+/// table takes (SpelaionDB's SDB-220): the same queries without the table's name, so each is
+/// exactly what [`describe_table`] says of it.
+pub fn describe_tables(conn: &Connection, schema: &str) -> Result<Vec<TableInfo>> {
+    describe(conn, schema, None)
+}
+
+/// A list `array_to_string` joined with a character no name contains, to keep to plain text.
+fn split(joined: Option<String>) -> Vec<String> {
+    joined
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split('\u{1}').map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// A row of `duckdb_constraints()`.
+struct ConstraintRow {
+    kind: String,
+    name: Option<String>,
+    columns: Vec<String>,
+    referenced_table: Option<String>,
+    referenced_columns: Vec<String>,
+    text: Option<String>,
+}
+
+/// The rows of a catalog query over a schema (`?1`, `?2`) or one of its tables (`?3`, null for
+/// all), by table: its first column is the table's name, and the rows' order is kept.
+fn by_table<T>(
+    conn: &Connection,
+    sql: &str,
+    (database, schema, name): (&str, &str, Option<&str>),
+    read: impl Fn(&duckdb::Row<'_>) -> duckdb::Result<T>,
+) -> Result<HashMap<String, Vec<T>>> {
+    let mut statement = conn.prepare(sql).map_err(map_error)?;
+    let rows = statement
         .query_map(params![database, schema, name], |r| {
-            Ok(ColumnInfo {
-                name: r.get(0)?,
-                native_type: r.get(1)?,
-                nullable: r.get(2)?,
-                default: r.get(3)?,
-                comment: r.get::<_, Option<String>>(4)?.filter(|c| !c.is_empty()),
-            })
+            Ok((r.get::<_, String>(0)?, read(r)?))
         })
-        .map_err(map_error)?
-        .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(map_error)?;
+    let mut tables: HashMap<String, Vec<T>> = HashMap::new();
+    for row in rows {
+        let (table, row) = row.map_err(map_error)?;
+        tables.entry(table).or_default().push(row);
+    }
+    Ok(tables)
+}
 
-    // Lists come back joined by a character no name contains, to keep to plain text.
-    let mut statement = conn
-        .prepare(
-            "select constraint_type, constraint_name, \
-                    array_to_string(constraint_column_names, chr(1)), \
-                    referenced_table, array_to_string(referenced_column_names, chr(1)), \
-                    constraint_text \
-             from duckdb_constraints() \
-             where database_name = ? and schema_name = ? and table_name = ? \
-               and constraint_type in ('PRIMARY KEY', 'FOREIGN KEY', 'UNIQUE', 'CHECK') \
-             order by constraint_index",
-        )
-        .map_err(map_error)?;
-    let split = |s: Option<String>| -> Vec<String> {
-        s.filter(|s| !s.is_empty())
-            .map(|s| s.split('\u{1}').map(String::from).collect())
-            .unwrap_or_default()
-    };
+/// One table or view (`name`), or every table of the schema.
+fn describe(conn: &Connection, schema: &str, name: Option<&str>) -> Result<Vec<TableInfo>> {
+    let (database, schema) = locate(conn, schema)?;
+    let mut objects = objects(conn, &database, &schema, name, &LikeFilter::default())?;
+    if name.is_none() {
+        objects.retain(|object| object.kind == ObjectKind::Table);
+    }
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let label = schema_label(conn, &database, &schema)?;
+    let of = (database.as_str(), schema.as_str(), name);
+    let mut columns = by_table(
+        conn,
+        "select table_name, column_name, data_type, is_nullable, column_default, comment \
+         from duckdb_columns() \
+         where database_name = ?1 and schema_name = ?2 and (?3 is null or table_name = ?3) \
+         order by table_name, column_index",
+        of,
+        |r| {
+            Ok(ColumnInfo {
+                name: r.get(1)?,
+                native_type: r.get(2)?,
+                nullable: r.get(3)?,
+                default: r.get(4)?,
+                comment: r.get::<_, Option<String>>(5)?.filter(|c| !c.is_empty()),
+            })
+        },
+    )?;
+    let mut constraints = by_table(
+        conn,
+        "select table_name, constraint_type, constraint_name, \
+                array_to_string(constraint_column_names, chr(1)), \
+                referenced_table, array_to_string(referenced_column_names, chr(1)), \
+                constraint_text \
+         from duckdb_constraints() \
+         where database_name = ?1 and schema_name = ?2 and (?3 is null or table_name = ?3) \
+           and constraint_type in ('PRIMARY KEY', 'FOREIGN KEY', 'UNIQUE', 'CHECK') \
+         order by table_name, constraint_index",
+        of,
+        |r| {
+            Ok(ConstraintRow {
+                kind: r.get(1)?,
+                name: r.get(2)?,
+                columns: split(r.get(3)?),
+                referenced_table: r.get(4)?,
+                referenced_columns: split(r.get(5)?),
+                text: r.get(6)?,
+            })
+        },
+    )?;
+    let mut indexes = by_table(
+        conn,
+        "select table_name, index_name, is_unique, coalesce(sql, '') from duckdb_indexes() \
+         where database_name = ?1 and schema_name = ?2 and (?3 is null or table_name = ?3) \
+         order by table_name, index_name",
+        of,
+        |r| {
+            Ok(IndexInfo {
+                name: r.get(1)?,
+                unique: r.get(2)?,
+                primary: false,
+                definition: r.get(3)?,
+            })
+        },
+    )?;
+    Ok(objects
+        .into_iter()
+        .map(|object| {
+            let name = object.name.clone();
+            table(
+                object,
+                &label,
+                columns.remove(&name).unwrap_or_default(),
+                constraints.remove(&name).unwrap_or_default(),
+                indexes.remove(&name).unwrap_or_default(),
+            )
+        })
+        .collect())
+}
+
+/// A table from its catalog rows; `schema` as [`list_schemas`] shows it.
+fn table(
+    object: ObjectInfo,
+    schema: &str,
+    columns: Vec<ColumnInfo>,
+    rows: Vec<ConstraintRow>,
+    created: Vec<IndexInfo>,
+) -> TableInfo {
     let mut primary_key = Vec::new();
     let mut foreign_keys = Vec::new();
     let mut indexes = Vec::new();
     let mut constraints = Vec::new();
-    let rows = statement
-        .query_map(params![database, schema, name], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-            ))
-        })
-        .map_err(map_error)?;
     for row in rows {
-        let (kind, constraint_name, columns_text, referenced_table, referenced_columns, text) =
-            row.map_err(map_error)?;
-        let constraint_columns = split(columns_text);
-        let constraint_kind = match kind.as_str() {
+        let constraint_kind = match row.kind.as_str() {
             "PRIMARY KEY" => Some(ConstraintKind::PrimaryKey),
             "UNIQUE" => Some(ConstraintKind::Unique),
             "CHECK" => Some(ConstraintKind::Check),
             _ => None,
         };
-        if let Some(kind) = constraint_kind {
-            constraints.push(ConstraintInfo {
-                name: constraint_name.clone(),
-                kind,
-                columns: if kind == ConstraintKind::Check {
-                    Vec::new()
-                } else {
-                    constraint_columns.clone()
-                },
-                definition: text.unwrap_or_default(),
+        let Some(kind) = constraint_kind else {
+            foreign_keys.push(ForeignKeyInfo {
+                name: row.name.unwrap_or_default(),
+                columns: row.columns,
+                // DuckDB keeps a key and the table it references in one schema.
+                referenced_schema: schema.to_string(),
+                referenced_table: row.referenced_table.unwrap_or_default(),
+                referenced_columns: row.referenced_columns,
             });
-        }
-        if kind == "UNIQUE" || kind == "CHECK" {
             continue;
-        }
-        if kind == "PRIMARY KEY" {
+        };
+        constraints.push(ConstraintInfo {
+            name: row.name.clone(),
+            kind,
+            columns: if kind == ConstraintKind::Check {
+                Vec::new()
+            } else {
+                row.columns.clone()
+            },
+            definition: row.text.unwrap_or_default(),
+        });
+        if kind == ConstraintKind::PrimaryKey {
             indexes.push(IndexInfo {
-                name: constraint_name
-                    .clone()
-                    .unwrap_or_else(|| format!("{name}_pkey")),
+                name: row.name.unwrap_or_else(|| format!("{}_pkey", object.name)),
                 unique: true,
                 primary: true,
-                definition: format!("PRIMARY KEY ({})", constraint_columns.join(", ")),
+                definition: format!("PRIMARY KEY ({})", row.columns.join(", ")),
             });
-            primary_key = constraint_columns;
-        } else {
-            foreign_keys.push(ForeignKeyInfo {
-                name: constraint_name.unwrap_or_default(),
-                columns: constraint_columns,
-                referenced_schema: schema_label(conn, &database, &schema)?,
-                referenced_table: referenced_table.unwrap_or_default(),
-                referenced_columns: split(referenced_columns),
-            });
+            primary_key = row.columns;
         }
     }
-
-    let mut statement = conn
-        .prepare(
-            "select index_name, is_unique, coalesce(sql, '') from duckdb_indexes() \
-             where database_name = ? and schema_name = ? and table_name = ? order by index_name",
-        )
-        .map_err(map_error)?;
-    let found = statement
-        .query_map(params![database, schema, name], |r| {
-            Ok(IndexInfo {
-                name: r.get(0)?,
-                unique: r.get(1)?,
-                primary: false,
-                definition: r.get(2)?,
-            })
-        })
-        .map_err(map_error)?;
-    for index in found {
-        indexes.push(index.map_err(map_error)?);
-    }
-
-    Ok(TableInfo {
+    indexes.extend(created);
+    TableInfo {
         object,
         columns,
         primary_key,
         indexes,
         foreign_keys,
         constraints,
-    })
+    }
 }
 
 /// The foreign keys pointing to `schema.name`. DuckDB keeps a key and the table it references
@@ -317,11 +377,6 @@ pub fn list_referencing_keys(
              order by table_name, constraint_name, constraint_index",
         )
         .map_err(map_error)?;
-    let split = |s: Option<String>| -> Vec<String> {
-        s.filter(|s| !s.is_empty())
-            .map(|s| s.split('\u{1}').map(String::from).collect())
-            .unwrap_or_default()
-    };
     let rows = statement
         .query_map(params![database, schema_name, name], |r| {
             Ok((

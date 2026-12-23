@@ -757,6 +757,61 @@ async fn introspection_describes_tables() {
     assert!(conn.describe_table("main", "missing").await.is_err());
 }
 
+/// Every table of a schema in one table's catalog queries (SpelaionDB's SDB-220) is each table
+/// exactly as `describe_table` describes it: composite and
+/// self-referencing keys, unique, check and index names, defaults, comments, a table with no keys,
+/// names that need quoting and an attached database. Views are not tables.
+#[tokio::test]
+async fn describe_tables_is_describe_table_for_every_table() {
+    let conn = memory().await;
+    exec_all(
+        &*conn,
+        r#"create table customer (id integer primary key, email varchar not null default 'x' unique,
+                                  referrer integer references customer (id), check (id > 0));
+         create index by_email on customer (email);
+         comment on table customer is 'customers';
+         comment on column customer.email is 'where we write';
+         create table "the ""lines""" (order_id integer, n integer, "the customer" integer,
+                                       total decimal(12, 2), primary key (order_id, n),
+                                       unique ("the customer", n), check (total >= 0),
+                                       foreign key ("the customer") references customer (id));
+         create index by_total on "the ""lines""" (total);
+         create table lonely (note varchar);
+         create view big as select * from customer;
+         attach ':memory:' as other;
+         create table other.main.customer (id integer primary key);
+         create table other.main.child (customer_id integer references customer (id))"#,
+    )
+    .await;
+    for (schema, names) in [
+        ("main", &["customer", "lonely", "the \"lines\""][..]),
+        ("other.main", &["child", "customer"][..]),
+    ] {
+        let all = conn.describe_tables(schema).await.unwrap();
+        let all = all.expect("every table at once");
+        let listed: Vec<_> = all.iter().map(|t| t.object.name.as_str()).collect();
+        assert_eq!(listed, names, "{schema}");
+        for table in &all {
+            let one = conn.describe_table(schema, &table.object.name).await;
+            assert_eq!(*table, one.unwrap(), "{schema}");
+        }
+        if schema == "main" {
+            let (customer, lonely, lines) = (&all[0], &all[1], &all[2]);
+            assert_eq!(customer.object.comment.as_deref(), Some("customers"));
+            assert_eq!(customer.foreign_keys[0].referenced_table, "customer");
+            assert_eq!(lines.primary_key, ["order_id", "n"]);
+            assert_eq!(lines.foreign_keys[0].columns, ["the customer"]);
+            assert_eq!((lines.constraints.len(), lines.indexes.len()), (3, 2));
+            assert!(lonely.primary_key.is_empty() && lonely.constraints.is_empty());
+        } else {
+            assert_eq!(all[0].foreign_keys[0].referenced_schema, "other.main");
+            assert_eq!(all[1].columns.len(), 1, "not main's customer");
+        }
+    }
+    // A schema that is not there has no tables, which is not "no batched read".
+    assert_eq!(conn.describe_tables("missing").await.unwrap(), Some(vec![]));
+}
+
 #[tokio::test]
 async fn attached_databases_are_browsable() {
     let other = TempDb::new("duck-attached");
