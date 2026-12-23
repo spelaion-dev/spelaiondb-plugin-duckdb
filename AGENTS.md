@@ -14,6 +14,9 @@ says only what is different in this repository.
   shared by clones (ADR-016 there). Arrow from DuckDB is converted in `exec.rs`; nested types
   are written as DuckDB's text in `format.rs`; the explorer's objects are in `objects.rs` and
   `introspect.rs`.
+  `describe_tables` (SpelaionDB's SDB-220) is every table of a schema in the catalog queries of
+  one: both go through `introspect::describe`, with or without the table's name, so the two
+  cannot differ (`tests/duckdb.rs` compares them, and so does SpelaionDB's conformance set).
 - `src/dbf.rs` and `src/read_dbf.rs`: `read_dbf(path)`, dBase and FoxPro tables (`.dbf`, with
   their `.dbt` or `.fpt` memos) as rows, for SpelaionDB's folders of files (SDB-323). Registered
   on in-memory connections only. **The files are untrusted input**: `dbf.rs` checks every count

@@ -304,6 +304,7 @@ enum Command {
     Schemas(LikeFilter, Reply<Vec<SchemaInfo>>),
     Objects(String, LikeFilter, Reply<Vec<ObjectInfo>>),
     Describe(String, String, Reply<TableInfo>),
+    DescribeAll(String, Reply<Vec<TableInfo>>),
     Referencing(String, String, Reply<Vec<ReferencingKey>>),
     SchemaObjects(String, LikeFilter, Reply<Vec<SchemaObject>>),
     Definition(Box<SchemaObject>, Reply<String>),
@@ -373,6 +374,9 @@ fn actor(
             }
             Command::Describe(schema, name, reply) => {
                 let _ = reply.send(introspect::describe_table(conn, &schema, &name));
+            }
+            Command::DescribeAll(schema, reply) => {
+                let _ = reply.send(introspect::describe_tables(conn, &schema));
             }
             Command::Columns(schema, reply) => {
                 let _ = reply.send(introspect::list_columns(conn, &schema));
@@ -610,6 +614,13 @@ impl Connection for DuckdbConnection {
         let (schema, name) = (schema.to_string(), name.to_string());
         self.ask(|reply| Command::Describe(schema, name, reply))
             .await
+    }
+
+    async fn describe_tables(&self, schema: &str) -> Result<Option<Vec<TableInfo>>> {
+        let schema = schema.to_string();
+        self.ask(|reply| Command::DescribeAll(schema, reply))
+            .await
+            .map(Some)
     }
 
     async fn list_columns(&self, schema: &str) -> Result<Vec<SchemaColumn>> {
